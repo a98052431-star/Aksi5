@@ -1,0 +1,197 @@
+name: Android Debug Build
+
+# Builds an installable debug APK on a clean Ubuntu runner.
+# Triggered on push to main, pull requests, and manually from the Actions tab.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: android-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.8-stable"
+  GODOT_DIR: "${{ github.workspace }}/.godot-ci"
+  ANDROID_PROJECT: "."
+  EXPORT_PRESET: "Android Debug"
+  APK_PATH: "build/akai-debug.apk"
+
+jobs:
+  build:
+    name: Export debug APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f project.godot || { echo "::error file=project.godot::project.godot is missing"; exit 1; }
+          test -f export_presets.cfg || { echo "::error file=export_presets.cfg::export_presets.cfg is missing"; exit 1; }
+          test -d scenes || { echo "::error::scenes directory is missing"; exit 1; }
+          test -d scripts || { echo "::error::scripts directory is missing"; exit 1; }
+          grep -q 'Android Debug' export_presets.cfg || { echo "::error::export preset 'Android Debug' not found in export_presets.cfg"; exit 1; }
+          echo "Project layout OK"
+          git lfs ls-files || true
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: "11076708"
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Accept Android SDK licences
+        shell: bash
+        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
+      - name: Install Linux audio and rendering libraries
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            unzip wget libvulkan1 libgl1 libxcursor1 libxinerama1 \
+            libxrandr2 libxi6 libx11-6 libasound2t64 || \
+          sudo apt-get install -y --no-install-recommends \
+            unzip wget libvulkan1 libgl1 libxcursor1 libxinerama1 \
+            libxrandr2 libxi6 libx11-6 libasound2
+
+      - name: Download Godot editor and export templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${GODOT_DIR}"
+          BASE="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}"
+          echo "Downloading Godot editor ${GODOT_VERSION}..."
+          wget -q "${BASE}/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -O /tmp/godot.zip
+          unzip -q -o /tmp/godot.zip -d "${GODOT_DIR}"
+          chmod +x "${GODOT_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "${GODOT_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64" --version
+          echo "Downloading export templates ${GODOT_VERSION}..."
+          wget -q "${BASE}/Godot_v${GODOT_VERSION}_export_templates.tpz" -O /tmp/templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          unzip -q -o /tmp/templates.tpz -d /tmp/templates
+          mv "/tmp/templates/templates" "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}"
+          ls -1 "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}" | grep -E 'android|version' || true
+          test -f "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}/android_debug.apk"
+          test -f "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}/android_release.apk"
+
+      - name: Prepare debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/share/godot"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -keyalg RSA -genkeypair -alias androiddebugkey \
+              -keypass android -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -dname "CN=Android Debug,O=Android,C=US" \
+              -validity 9999 -deststoretype pkcs12
+          fi
+          SETTINGS="$HOME/.local/share/godot/editor_settings-4.tres"
+          {
+            printf '[gd_resource type="EditorSettings" format=3]\n\n'
+            printf '[resource]\n'
+            printf 'export/android/java_sdk_path = "%s"\n' "${JAVA_HOME}"
+            printf 'export/android/android_sdk_path = "%s"\n' "${ANDROID_SDK_ROOT}"
+            printf 'export/android/java_sdk_version = "17"\n'
+            printf 'export/android/debug_keystore = "%s/.android/debug.keystore"\n' "${HOME}"
+            printf 'export/android/debug_keystore_user = "androiddebugkey"\n'
+            printf 'export/android/debug_keystore_pass = "android"\n'
+          } > "${SETTINGS}"
+          echo "Editor settings written"
+
+      - name: Import project (headless)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT="${GODOT_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64"
+          timeout 600 "${GODOT}" --headless --path "${ANDROID_PROJECT}" --import 2>&1 | tee /tmp/import.log || {
+            echo "::error::Godot project import failed"; tail -60 /tmp/import.log; exit 1; }
+          echo "Import completed"
+
+      - name: Run headless smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT="${GODOT_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64"
+          set +e
+          timeout 420 "${GODOT}" --headless --path "${ANDROID_PROJECT}" -- --smoke-test 2>&1 | tee /tmp/smoke.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          grep -E 'RESULT:|SMOKE_TEST_RESULT' /tmp/smoke.log || true
+          if ! grep -q 'SMOKE_TEST_RESULT=PASS' /tmp/smoke.log; then
+            echo "::error::Headless smoke test failed (exit ${STATUS})"
+            grep -E 'FAIL |SCRIPT ERROR|Parse Error' /tmp/smoke.log | head -40 || true
+            exit 1
+          fi
+          echo "Smoke test passed"
+
+      - name: Export Android debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT="${GODOT_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64"
+          mkdir -p build
+          rm -f "${APK_PATH}"
+          timeout 900 "${GODOT}" --headless --path "${ANDROID_PROJECT}" --export-debug "${EXPORT_PRESET}" "${APK_PATH}" 2>&1 | tee /tmp/export.log || {
+            echo "::error::Godot Android export failed"; tail -80 /tmp/export.log; exit 1; }
+          test -s "${APK_PATH}" || { echo "::error::APK was not produced at ${APK_PATH}"; exit 1; }
+          ls -lh "${APK_PATH}"
+          file "${APK_PATH}" || true
+          # Confirm it is a real ZIP/APK container with AndroidManifest.xml
+          unzip -l "${APK_PATH}" | grep -q 'AndroidManifest.xml' || { echo "::error::APK lacks AndroidManifest.xml"; exit 1; }
+          unzip -l "${APK_PATH}" | grep -q 'lib/arm64-v8a/' || { echo "::error::APK is missing arm64-v8a native libraries"; exit 1; }
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Android Debug Build"
+            echo
+            if [ -s "${APK_PATH}" ]; then
+              SIZE=$(du -h "${APK_PATH}" | cut -f1)
+              echo "- Preset: \`${EXPORT_PRESET}\`"
+              echo "- APK: \`${APK_PATH}\` (${SIZE})"
+              echo "- Godot: ${GODOT_VERSION}"
+              echo "- Status: APK ready in the workflow artifacts"
+            else
+              echo "- Status: build did not produce an APK — see the failed step log above"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: akai-debug-apk
+          path: build/akai-debug.apk
+          if-no-files-found: error
+          retention-days: 30

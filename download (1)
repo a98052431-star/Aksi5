@@ -1,0 +1,30 @@
+# Godot 4 editor & import caches
+.godot/
+export_credentials.cfg
+override.cfg
+
+# Build outputs
+build/
+*.apk
+*.aab
+*.pck
+
+# Signing material — NEVER commit
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.properties
+.gradle/
+local.properties
+.godot-ci/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+__pycache__/
+*.pyc
